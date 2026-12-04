@@ -4,13 +4,30 @@ The iOS app sends mouse / keyboard / media events to this helper, which
 injects them as real input on macOS, Windows, or Linux. There are four ways
 to connect; pick whichever suits your setup.
 
-## Setup
+Prebuilt downloads (Mac `.zip` / Windows `.exe`) ship from GitHub Releases and
+are linked on [drop-dollar.com/mouse](https://www.drop-dollar.com/mouse):
+
+- `MouseMe-Helper-macOS.zip`
+- `MouseMe-Helper-windows.exe`
+
+## Setup (from source)
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate
-pip install pyautogui zeroconf qrcode bleak
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+python3 mouseme_server.py
 ```
+
+## Build one-file binaries
+
+```bash
+pip install -r requirements.txt
+pyinstaller mouseme-helper.spec
+# → dist/MouseMe Helper   (macOS) or dist/MouseMe Helper.exe (Windows)
+```
+
+CI: `.github/workflows/desktop-helper.yml` builds both platforms on tag `helper-v*`.
 
 ## Connection modes
 

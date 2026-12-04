@@ -252,7 +252,24 @@ def register_helper_bonjour(zc: "Zeroconf", port: int) -> "ServiceInfo":
     return info
 
 
+def _print_banner():
+    print("=" * 56)
+    print("  MouseMe Helper — desktop receiver")
+    print("  Waiting for iPhone…")
+    print("=" * 56)
+    if IS_MAC:
+        print()
+        print("macOS: grant Accessibility so clicks/scroll/keys work:")
+        print("  System Settings → Privacy & Security → Accessibility")
+        print("  → enable “MouseMe Helper” (or your Terminal).")
+    elif IS_WIN:
+        print()
+        print("Windows: if SmartScreen warns, choose More info → Run anyway.")
+    print()
+
+
 def run_listen(port: int, no_qr: bool):
+    _print_banner()
     if Zeroconf is None:
         print("zeroconf not installed — running without Bonjour. `pip install zeroconf`")
         zc = None
@@ -266,9 +283,9 @@ def run_listen(port: int, no_qr: bool):
         ip = _local_ip()
         hostname = socket.gethostname().split(".")[0]
         url = f"mouseme://connect?host={ip}&port={port}&name={hostname}"
-        print(f"MouseMe helper listening on {ip}:{port}")
+        print(f"Listening on {ip}:{port}")
         if zc is not None:
-            print(f"Bonjour: {SERVICE_TYPE_HELPER}")
+            print(f"Bonjour: {SERVICE_TYPE_HELPER}  (shows under Computers nearby)")
         print(f"Pairing URL: {url}")
         if qrcode is not None and not no_qr:
             qr = qrcode.QRCode(border=1)
@@ -277,10 +294,12 @@ def run_listen(port: int, no_qr: bool):
             print()
             qr.print_ascii(invert=True)
             print("Scan from the MouseMe app's Connect tab.")
+        print()
+        print("Open MouseMe on iPhone → Connect → Computers nearby (or scan QR).")
         print("Press Ctrl+C to stop.")
         server.serve_forever()
     except KeyboardInterrupt:
-        pass
+        print("\nStopped. Goodbye.")
     finally:
         if zc and info:
             zc.unregister_service(info)
