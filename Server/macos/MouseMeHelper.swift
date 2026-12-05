@@ -35,9 +35,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildWindow()
-        startListener()
         refreshTrust()
         NSApp.activate(ignoringOtherApps: true)
+        takeOverThenListen()
+    }
+
+    /// Quit App Store MouseMe / leftover helpers holding 8237, then bind.
+    private func takeOverThenListen() {
+        statusField.stringValue = "Taking over…"
+        let closed = MouseMeTakeover.quitRivals()
+        if closed.isEmpty {
+            detailField.stringValue = "Starting receiver…"
+        } else {
+            detailField.stringValue = "Closed \(closed.joined(separator: ", ")) so this Drop Dollar helper can receive."
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            MouseMeTakeover.killLingeringListeners(on: 8237)
+            self?.startListener()
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -122,7 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         listener?.cancel()
         listener = nil
         fallbackAttempts = 0
-        startListener()
+        takeOverThenListen()
     }
 
     private func startListener() {
@@ -469,6 +484,74 @@ final class EventInjector {
         case "up": return 126
         default: return 0xFFFF
         }
+    }
+}
+
+/// Close App Store MouseMe (and extra Helper copies) so Drop Dollar can own the port.
+enum MouseMeTakeover {
+    static func quitRivals() -> [String] {
+        let me = ProcessInfo.processInfo.processIdentifier
+        var closed: [String] = []
+        for app in NSWorkspace.shared.runningApplications {
+            if app.processIdentifier == me { continue }
+            guard isMouseMe(app) else { continue }
+            let label = app.localizedName ?? app.bundleIdentifier ?? "MouseMe"
+            if !app.terminate() {
+                app.forceTerminate()
+            }
+            closed.append(label)
+        }
+        return closed
+    }
+
+    static func killLingeringListeners(on port: UInt16) {
+        let me = ProcessInfo.processInfo.processIdentifier
+        for pid in listeningPids(on: port) where pid != me {
+            if let app = NSRunningApplication(processIdentifier: pid), isMouseMe(app) {
+                app.forceTerminate()
+            } else if processLooksLikeMouseMe(pid) {
+                kill(pid, SIGTERM)
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) {
+                    kill(pid, SIGKILL)
+                }
+            }
+        }
+    }
+
+    private static func isMouseMe(_ app: NSRunningApplication) -> Bool {
+        let bid = app.bundleIdentifier ?? ""
+        if bid == "Fermoselle.MouseMe" || bid.hasPrefix("Fermoselle.MouseMe") { return true }
+        if bid == "llc.dropdollar.MouseMeHelper" { return true }
+        let name = app.localizedName ?? ""
+        if name.localizedCaseInsensitiveContains("MouseMe") { return true }
+        if let path = app.executableURL?.path, path.localizedCaseInsensitiveContains("MouseMe") { return true }
+        return false
+    }
+
+    private static func processLooksLikeMouseMe(_ pid: Int32) -> Bool {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/ps")
+        task.arguments = ["-p", "\(pid)", "-o", "comm="]
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = Pipe()
+        do { try task.run() } catch { return false }
+        task.waitUntilExit()
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        return out.localizedCaseInsensitiveContains("MouseMe") || out.localizedCaseInsensitiveContains("mouseme")
+    }
+
+    private static func listeningPids(on port: UInt16) -> [Int32] {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        task.arguments = ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-t"]
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = Pipe()
+        do { try task.run() } catch { return [] }
+        task.waitUntilExit()
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        return out.split(whereSeparator: \.isNewline).compactMap { Int32($0.trimmingCharacters(in: .whitespaces)) }
     }
 }
 

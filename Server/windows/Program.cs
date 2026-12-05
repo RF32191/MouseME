@@ -67,8 +67,31 @@ sealed class ReceiverForm : Form
         FormClosed += (_, _) => Stop();
     }
 
+    static void QuitRivalMouseMe()
+    {
+        var me = Environment.ProcessId;
+        foreach (var p in Process.GetProcesses())
+        {
+            try
+            {
+                if (p.Id == me) continue;
+                var n = p.ProcessName;
+                if (n.Contains("MouseMe", StringComparison.OrdinalIgnoreCase))
+                    p.Kill(entireProcessTree: true);
+            }
+            catch
+            {
+                /* already exiting */
+            }
+        }
+        Thread.Sleep(700);
+    }
+
     void Start()
     {
+        _status.Text = "Taking over…";
+        _detail.Text = "Closing other MouseMe copies so this Drop Dollar helper can receive.";
+        QuitRivalMouseMe();
         _cts = new CancellationTokenSource();
         int bound = Port;
         SocketException? last = null;
