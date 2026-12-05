@@ -48,7 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
-        if Self.installIntoApplications(from: src) { return }
+        Self.copyIntoApplications(from: src)
         buildWindow()
         refreshTrust()
         trustTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -78,11 +78,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         try? p.run()
     }
 
-    /// Accessibility sticks to a stable /Applications copy, not Downloads/-2/Trash.
-    @discardableResult
-    static func installIntoApplications(from src: URL) -> Bool {
+    /// Copy to Applications for next time, but keep THIS window running so a QR always appears.
+    static func copyIntoApplications(from src: URL) {
         let dest = applicationsURL()
-        guard src.path != dest.path else { return false }
+        guard src.path != dest.path, !isInTrash(src) else { return }
         let fm = FileManager.default
         do {
             let staging = dest.deletingLastPathComponent()
@@ -99,30 +98,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 try fm.moveItem(at: staging, to: dest)
             }
-            let open = Process()
-            open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            open.arguments = ["-n", dest.path]
-            try open.run()
-            DispatchQueue.main.async { NSApp.terminate(nil) }
-            return true
         } catch {
-            return false
+            /* keep running from the current copy */
         }
     }
 
-    /// Quit App Store MouseMe / leftover helpers holding 8237, then bind.
+    /// Force-quit App Store MouseMe / leftover helpers, wait for 8237, then bind and show QR.
     private func takeOverThenListen() {
         statusField.stringValue = "Taking over…"
-        let closed = MouseMeTakeover.quitRivals()
-        if closed.isEmpty {
-            detailField.stringValue = "Starting receiver…"
-        } else {
-            detailField.stringValue = "Closed \(closed.joined(separator: ", ")) so this Drop Dollar helper can receive."
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+        showPairingQR(port: 8237, note: "Closing other MouseMe copies, then listening…")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let closed = MouseMeTakeover.quitRivalsHard()
             MouseMeTakeover.killLingeringListeners(on: 8237)
-            self?.startListener()
+            MouseMeTakeover.waitUntilPortFree(8237, timeout: 3)
+            DispatchQueue.main.async {
+                if !closed.isEmpty {
+                    self.detailField.stringValue = "Closed \(closed.joined(separator: ", ")). Starting receiver…"
+                }
+                self.startListener()
+            }
         }
+    }
+
+    private func showPairingQR(port: UInt16, note: String? = nil) {
+        let ip = Self.localIP() ?? "127.0.0.1"
+        let name = Host.current().localizedName ?? "Mac"
+        let url = "mouseme://connect?host=\(ip)&port=\(port)&name=\(name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name)"
+        var detail = "Listening on \(ip):\(port)\nScan this QR from MouseMe on iPhone.\n\(url)"
+        if let note, !note.isEmpty { detail = note + "\n" + detail }
+        if port != 8237 { detail = "Port 8237 was busy, using \(port).\n" + detail }
+        detailField.stringValue = detail
+        qrView.image = Self.qrImage(url)
+        qrView.wantsLayer = true
+        qrView.layer?.backgroundColor = NSColor.white.cgColor
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -153,6 +161,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         qrView = NSImageView(frame: NSRect(x: 95, y: 250, width: 230, height: 230))
         qrView.imageScaling = .scaleProportionallyUpOrDown
+        qrView.wantsLayer = true
+        qrView.layer?.backgroundColor = NSColor.white.cgColor
+        qrView.image = Self.qrImage("mouseme://connect?host=0.0.0.0&port=8237&name=Mac")
 
         enableButton = NSButton(frame: NSRect(x: 24, y: 196, width: 372, height: 36))
         enableButton.title = "Enable left & right clicks"
@@ -269,15 +280,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let p = listener?.port?.rawValue { boundPort = p }
             refreshTrust()
             statusField.stringValue = "Waiting for iPhone…"
-            let ip = Self.localIP() ?? "unknown"
-            let name = Host.current().localizedName ?? "Mac"
-            let url = "mouseme://connect?host=\(ip)&port=\(boundPort)&name=\(name)"
-            var detail = "Listening on \(ip):\(boundPort)\nPairing URL:\n\(url)"
-            if boundPort != 8237 {
-                detail = "Port 8237 was busy, so this helper is on \(boundPort).\n" + detail
-            }
-            detailField.stringValue = detail
-            qrView.image = Self.qrImage(url)
+            showPairingQR(port: boundPort)
+        case .waiting(let err):
+            statusField.stringValue = "Allow Local Network"
+            showPairingQR(port: boundPort, note: "macOS is asking for Local Network. Click Allow, then scan the QR.\n\(err.localizedDescription)")
         case .failed(let err):
             if isAddressInUse(err), fallbackAttempts < 8 {
                 fallbackAttempts += 1
@@ -289,8 +295,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             } else {
                 showBusyPort(err.localizedDescription)
+                showPairingQR(port: boundPort, note: "Listener error — QR still encodes this Mac’s IP. Try Retry.")
             }
         default:
+            showPairingQR(port: boundPort, note: "Starting listener…")
             break
         }
     }
@@ -421,11 +429,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         filter.setValue(data, forKey: "inputMessage")
         filter.setValue("M", forKey: "inputCorrectionLevel")
         guard let output = filter.outputImage else { return nil }
-        let scaled = output.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
-        let rep = NSCIImageRep(ciImage: scaled)
-        let image = NSImage(size: rep.size)
-        image.addRepresentation(rep)
-        return image
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 12, y: 12))
+        let ctx = CIContext(options: nil)
+        guard let cg = ctx.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: scaled.extent.width, height: scaled.extent.height))
     }
 }
 
@@ -621,19 +628,33 @@ final class EventInjector {
 
 /// Close App Store MouseMe (and extra Helper copies) so Drop Dollar can own the port.
 enum MouseMeTakeover {
-    static func quitRivals() -> [String] {
+    /// Always force-quit App Store MouseMe and extra helpers. `terminate()` alone is ignored.
+    static func quitRivalsHard() -> [String] {
         let me = ProcessInfo.processInfo.processIdentifier
         var closed: [String] = []
         for app in NSWorkspace.shared.runningApplications {
             if app.processIdentifier == me { continue }
             guard isMouseMe(app) else { continue }
             let label = app.localizedName ?? app.bundleIdentifier ?? "MouseMe"
-            if !app.terminate() {
-                app.forceTerminate()
-            }
+            app.terminate()
+            app.forceTerminate()
             closed.append(label)
         }
+        for pid in listeningPids(on: 8237) where pid != me {
+            if processLooksLikeMouseMe(pid) {
+                kill(pid, SIGKILL)
+                closed.append("pid \(pid)")
+            }
+        }
         return closed
+    }
+
+    static func waitUntilPortFree(_ port: UInt16, timeout: TimeInterval) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if HelperPortPicker.canBind(port) { return }
+            Thread.sleep(forTimeInterval: 0.15)
+        }
     }
 
     static func killLingeringListeners(on port: UInt16) {
