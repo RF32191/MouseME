@@ -27,6 +27,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var detailField: NSTextField!
     private var qrView: NSImageView!
     private var enableButton: NSButton!
+    private var clickStatusField: NSTextField!
+    private var testLeftButton: NSButton!
+    private var testRightButton: NSButton!
+    private var trustTimer: Timer?
     private var listener: NWListener?
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var boundPort: UInt16 = 8237
@@ -34,10 +38,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let injector = EventInjector()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if Self.installIntoApplications() { return }
         buildWindow()
         refreshTrust()
+        trustTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.refreshTrust()
+        }
         NSApp.activate(ignoringOtherApps: true)
         takeOverThenListen()
+    }
+
+    /// Accessibility sticks to a stable /Applications copy, not the Downloads zip.
+    @discardableResult
+    static func installIntoApplications() -> Bool {
+        let src = Bundle.main.bundleURL.standardizedFileURL
+        let dest = URL(fileURLWithPath: "/Applications/MouseMe Helper.app").standardizedFileURL
+        guard src.path != dest.path else { return false }
+        let fm = FileManager.default
+        do {
+            if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+            try fm.copyItem(at: src, to: dest)
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+            p.arguments = ["-cr", dest.path]
+            try p.run()
+            p.waitUntilExit()
+            NSWorkspace.shared.openApplication(at: dest, configuration: NSWorkspace.OpenConfiguration()) { _, _ in
+                DispatchQueue.main.async { NSApp.terminate(nil) }
+            }
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// Quit App Store MouseMe / leftover helpers holding 8237, then bind.
@@ -58,7 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     private func buildWindow() {
-        let rect = NSRect(x: 0, y: 0, width: 420, height: 560)
+        let rect = NSRect(x: 0, y: 0, width: 420, height: 640)
         window = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable],
@@ -74,33 +106,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         content.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
 
         let title = makeLabel("Waiting for iPhone…", size: 20, bold: true)
-        title.frame = NSRect(x: 24, y: 510, width: 372, height: 28)
+        title.frame = NSRect(x: 24, y: 590, width: 372, height: 28)
         statusField = title
 
         let detail = makeLabel("", size: 12, bold: false)
-        detail.frame = NSRect(x: 24, y: 430, width: 372, height: 72)
+        detail.frame = NSRect(x: 24, y: 510, width: 372, height: 72)
         detailField = detail
 
-        qrView = NSImageView(frame: NSRect(x: 85, y: 160, width: 250, height: 250))
+        qrView = NSImageView(frame: NSRect(x: 95, y: 250, width: 230, height: 230))
         qrView.imageScaling = .scaleProportionallyUpOrDown
 
-        enableButton = NSButton(frame: NSRect(x: 24, y: 96, width: 372, height: 36))
-        enableButton.title = "Enable clicks, scroll & keyboard"
+        enableButton = NSButton(frame: NSRect(x: 24, y: 196, width: 372, height: 36))
+        enableButton.title = "Enable left & right clicks"
         enableButton.bezelStyle = .rounded
         enableButton.target = self
         enableButton.action = #selector(enableClicks)
 
+        let clickStatus = makeLabel("Clicks: checking…", size: 12, bold: true)
+        clickStatus.frame = NSRect(x: 24, y: 168, width: 372, height: 22)
+        clickStatusField = clickStatus
+
+        testLeftButton = NSButton(frame: NSRect(x: 24, y: 124, width: 180, height: 32))
+        testLeftButton.title = "Test left click"
+        testLeftButton.bezelStyle = .rounded
+        testLeftButton.target = self
+        testLeftButton.action = #selector(testLeft)
+
+        testRightButton = NSButton(frame: NSRect(x: 216, y: 124, width: 180, height: 32))
+        testRightButton.title = "Test right click"
+        testRightButton.bezelStyle = .rounded
+        testRightButton.target = self
+        testRightButton.action = #selector(testRight)
+
         let hint = makeLabel(
-            "Keep this window open. On iPhone: MouseMe → Connect → Computers nearby, or scan the QR.",
+            "Keep this window open. Drag this app to Applications if you haven’t. On iPhone: MouseMe → Connect → scan the QR.",
             size: 11,
             bold: false
         )
-        hint.frame = NSRect(x: 24, y: 24, width: 372, height: 56)
+        hint.frame = NSRect(x: 24, y: 24, width: 372, height: 88)
 
         content.addSubview(title)
         content.addSubview(detail)
         content.addSubview(qrView)
         content.addSubview(enableButton)
+        content.addSubview(clickStatus)
+        content.addSubview(testLeftButton)
+        content.addSubview(testRightButton)
         content.addSubview(hint)
         window.contentView = content
         window.makeKeyAndOrderFront(nil)
@@ -127,10 +178,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         enableButton.target = self
         enableButton.action = #selector(enableClicks)
         let trusted = AXIsProcessTrusted()
-        enableButton.title = trusted
-            ? "Clicks enabled"
-            : "Enable clicks, scroll & keyboard"
+        enableButton.title = trusted ? "Left & right clicks enabled" : "Enable left & right clicks"
         enableButton.isEnabled = !trusted
+        clickStatusField?.stringValue = trusted
+            ? "Clicks: ON — left and right click from the iPhone"
+            : "Clicks: OFF — macOS is blocking them until Accessibility is on"
+        clickStatusField?.textColor = trusted ? .systemGreen : .systemOrange
+        testLeftButton?.isEnabled = trusted
+        testRightButton?.isEnabled = trusted
+    }
+
+    @objc private func testLeft() {
+        injector.click(button: "left", action: "click")
+    }
+
+    @objc private func testRight() {
+        injector.click(button: "right", action: "click")
     }
 
     @objc private func retryListen() {
@@ -331,6 +394,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 final class EventInjector {
     private var scrollX: Double = 0
     private var scrollY: Double = 0
+    private var lastClickButton: String?
+    private var lastClickAt: Date?
+    private var clickStreak: Int = 0
+    private let hid = CGEventSource(stateID: .hidSystemState)
 
     func apply(_ evt: [String: Any]) {
         let t = evt["t"] as? String ?? ""
@@ -372,7 +439,7 @@ final class EventInjector {
         CGWarpMouseCursorPosition(CGPoint(x: point.x, y: maxY - point.y))
     }
 
-    private func click(button: String, action: String) {
+    func click(button: String, action: String) {
         let loc = CGEvent(source: nil)?.location ?? .zero
         let cgButton: CGMouseButton
         let down: CGEventType
@@ -385,12 +452,39 @@ final class EventInjector {
         default:
             cgButton = .left; down = .leftMouseDown; up = .leftMouseUp
         }
-        if action != "up" { post(down, at: loc, button: cgButton) }
-        if action != "down" { post(up, at: loc, button: cgButton) }
+        let state: Int
+        if action == "up" {
+            state = max(clickStreak, 1)
+        } else {
+            state = nextClickState(for: button)
+        }
+        if action != "up" { post(down, at: loc, button: cgButton, clickState: state) }
+        if action != "down" { post(up, at: loc, button: cgButton, clickState: state) }
     }
 
-    private func post(_ type: CGEventType, at point: CGPoint, button: CGMouseButton) {
-        guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: button) else { return }
+    private func nextClickState(for button: String) -> Int {
+        let now = Date()
+        if lastClickButton == button, let last = lastClickAt, now.timeIntervalSince(last) < 0.45 {
+            clickStreak = min(clickStreak + 1, 3)
+        } else {
+            clickStreak = 1
+        }
+        lastClickButton = button
+        lastClickAt = now
+        return clickStreak
+    }
+
+    private func post(_ type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int = 1) {
+        guard let event = CGEvent(
+            mouseEventSource: hid,
+            mouseType: type,
+            mouseCursorPosition: point,
+            mouseButton: button
+        ) else { return }
+        event.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
+        if button == .center {
+            event.setIntegerValueField(.mouseEventButtonNumber, value: 2)
+        }
         event.post(tap: .cghidEventTap)
     }
 

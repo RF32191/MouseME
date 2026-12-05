@@ -43,8 +43,13 @@ xattr -cr "$APP" 2>/dev/null || true
 # Ad-hoc sign so macOS treats it as an application (Developer ID/notarize later).
 codesign --force --deep --sign - --timestamp=none "$APP"
 
-# Finder-friendly zip that preserves the .app bundle, without AppleDouble junk.
+# Finder-friendly zip: .app + open-first note, no AppleDouble junk.
 export COPYFILE_DISABLE=1
-ditto -c -k --norsrc --keepParent "$APP" "$DIST/MouseMe-Helper-macOS.zip"
+STAGE="$DIST/stage"
+rm -rf "$STAGE"
+mkdir -p "$STAGE"
+ditto --norsrc "$APP" "$STAGE/MouseMe Helper.app"
+cp "$ROOT/OPEN-ME-FIRST.txt" "$STAGE/OPEN-ME-FIRST.txt"
+ditto -c -k --norsrc "$STAGE" "$DIST/MouseMe-Helper-macOS.zip"
 ls -lh "$DIST/MouseMe-Helper-macOS.zip"
 file "$BIN"

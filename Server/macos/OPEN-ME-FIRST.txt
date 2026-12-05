@@ -1,0 +1,15 @@
+MouseMe Helper for Mac (Drop Dollar) — left & right click receiver
+
+This is NOT the App Store app. It is the Drop Dollar helper that actually
+injects left click, right click, scroll, and keys on this Mac.
+
+1. Drag "MouseMe Helper.app" into Applications (the app tries this for you).
+2. Right-click the app → Open. If macOS says it can't verify malware:
+   System Settings → Privacy & Security → Open Anyway.
+3. In the helper window tap **Enable left & right clicks**.
+4. Flip the MouseMe Helper switch in Accessibility.
+5. Use Test left click / Test right click to confirm.
+6. Keep this window open. On iPhone: MouseMe → Connect → scan the QR.
+
+The helper quits the App Store MouseMe if that copy is holding the port,
+so this one can receive.
