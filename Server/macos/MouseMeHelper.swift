@@ -38,7 +38,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let injector = EventInjector()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if Self.installIntoApplications() { return }
+        let src = Bundle.main.bundleURL.standardizedFileURL
+        if Self.isInTrash(src) {
+            Self.launchApplicationsCopyIfPresent()
+            let alert = NSAlert()
+            alert.messageText = "This copy is in the Trash"
+            alert.informativeText = "macOS tried to open “MouseMe Helper-2” from the Trash. Use /Applications/MouseMe Helper.app instead — not Downloads duplicates or Trash."
+            alert.runModal()
+            NSApp.terminate(nil)
+            return
+        }
+        if Self.installIntoApplications(from: src) { return }
         buildWindow()
         refreshTrust()
         trustTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -48,24 +58,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         takeOverThenListen()
     }
 
-    /// Accessibility sticks to a stable /Applications copy, not the Downloads zip.
+    static func applicationsURL() -> URL {
+        URL(fileURLWithPath: "/Applications/MouseMe Helper.app").standardizedFileURL
+    }
+
+    static func isInTrash(_ url: URL) -> Bool {
+        let path = url.path
+        return path.contains("/.Trash/") || path.contains("/Trash/")
+    }
+
+    /// Open the Applications copy by path (`open -n`) so Launch Services
+    /// cannot redirect to a Trashed “MouseMe Helper-2”.
+    static func launchApplicationsCopyIfPresent() {
+        let dest = applicationsURL()
+        guard FileManager.default.fileExists(atPath: dest.path) else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        p.arguments = ["-n", dest.path]
+        try? p.run()
+    }
+
+    /// Accessibility sticks to a stable /Applications copy, not Downloads/-2/Trash.
     @discardableResult
-    static func installIntoApplications() -> Bool {
-        let src = Bundle.main.bundleURL.standardizedFileURL
-        let dest = URL(fileURLWithPath: "/Applications/MouseMe Helper.app").standardizedFileURL
+    static func installIntoApplications(from src: URL) -> Bool {
+        let dest = applicationsURL()
         guard src.path != dest.path else { return false }
         let fm = FileManager.default
         do {
-            if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
-            try fm.copyItem(at: src, to: dest)
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-            p.arguments = ["-cr", dest.path]
-            try p.run()
-            p.waitUntilExit()
-            NSWorkspace.shared.openApplication(at: dest, configuration: NSWorkspace.OpenConfiguration()) { _, _ in
-                DispatchQueue.main.async { NSApp.terminate(nil) }
+            let staging = dest.deletingLastPathComponent()
+                .appendingPathComponent("MouseMe Helper.installing.app")
+            try? fm.removeItem(at: staging)
+            try fm.copyItem(at: src, to: staging)
+            let xattr = Process()
+            xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+            xattr.arguments = ["-cr", staging.path]
+            try xattr.run()
+            xattr.waitUntilExit()
+            if fm.fileExists(atPath: dest.path) {
+                _ = try fm.replaceItemAt(dest, withItemAt: staging)
+            } else {
+                try fm.moveItem(at: staging, to: dest)
             }
+            let open = Process()
+            open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            open.arguments = ["-n", dest.path]
+            try open.run()
+            DispatchQueue.main.async { NSApp.terminate(nil) }
             return true
         } catch {
             return false
