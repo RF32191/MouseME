@@ -29,7 +29,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var enableButton: NSButton!
     private var listener: NWListener?
     private var connections: [ObjectIdentifier: NWConnection] = [:]
-    private let port: NWEndpoint.Port = 8237
+    private var boundPort: UInt16 = 8237
+    private var fallbackAttempts = 0
     private let injector = EventInjector()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -108,6 +109,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshTrust() {
+        enableButton.target = self
+        enableButton.action = #selector(enableClicks)
         let trusted = AXIsProcessTrusted()
         enableButton.title = trusted
             ? "Clicks enabled"
@@ -115,11 +118,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         enableButton.isEnabled = !trusted
     }
 
+    @objc private func retryListen() {
+        listener?.cancel()
+        listener = nil
+        fallbackAttempts = 0
+        startListener()
+    }
+
     private func startListener() {
+        let picked = HelperPortPicker.firstFree(preferred: 8237)
+        boundPort = picked == 0 ? 8237 : picked
+        let nwPort: NWEndpoint.Port = picked == 0 ? .any : (NWEndpoint.Port(rawValue: picked) ?? .any)
         do {
             let params = NWParameters.tcp
-            params.allowLocalEndpointReuse = true
-            listener = try NWListener(using: params, on: port)
+            params.allowLocalEndpointReuse = false
+            listener = try NWListener(using: params, on: nwPort)
             let host = Host.current().localizedName ?? "Mac"
             listener?.service = NWListener.Service(name: "MouseMe \(host)", type: "_mouseme._tcp")
             listener?.newConnectionHandler = { [weak self] conn in
@@ -130,26 +143,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             listener?.start(queue: .global(qos: .userInitiated))
         } catch {
-            statusField.stringValue = "Could not listen on port 8237"
-            detailField.stringValue = error.localizedDescription
+            showBusyPort(error.localizedDescription)
         }
     }
 
     private func onListener(_ state: NWListener.State) {
         switch state {
         case .ready:
+            if let p = listener?.port?.rawValue { boundPort = p }
+            refreshTrust()
             statusField.stringValue = "Waiting for iPhone…"
             let ip = Self.localIP() ?? "unknown"
             let name = Host.current().localizedName ?? "Mac"
-            let url = "mouseme://connect?host=\(ip)&port=8237&name=\(name)"
-            detailField.stringValue = "Listening on \(ip):8237\nPairing URL:\n\(url)"
+            let url = "mouseme://connect?host=\(ip)&port=\(boundPort)&name=\(name)"
+            var detail = "Listening on \(ip):\(boundPort)\nPairing URL:\n\(url)"
+            if boundPort != 8237 {
+                detail = "Port 8237 was busy, so this helper is on \(boundPort).\n" + detail
+            }
+            detailField.stringValue = detail
             qrView.image = Self.qrImage(url)
         case .failed(let err):
-            statusField.stringValue = "Listener failed"
-            detailField.stringValue = err.localizedDescription
+            if isAddressInUse(err), fallbackAttempts < 8 {
+                fallbackAttempts += 1
+                let dead = listener
+                listener = nil
+                dead?.cancel()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                    self?.startListener()
+                }
+            } else {
+                showBusyPort(err.localizedDescription)
+            }
         default:
             break
         }
+    }
+
+    private func showBusyPort(_ raw: String) {
+        statusField.stringValue = "Port was busy — retry"
+        detailField.stringValue = """
+        Another MouseMe or Helper is already receiving.
+        Quit extra copies, then tap Retry. It will take the next free port.
+
+        (\(raw))
+        """
+        enableButton.title = "Retry on a free port"
+        enableButton.isEnabled = true
+        enableButton.target = self
+        enableButton.action = #selector(retryListen)
+    }
+
+    private func isAddressInUse(_ err: NWError) -> Bool {
+        if case .posix(let code) = err, code == .EADDRINUSE { return true }
+        let s = err.localizedDescription.lowercased()
+        return s.contains("already in use") || s.contains("address in use") || s.contains("in use")
     }
 
     private func accept(_ conn: NWConnection) {
@@ -422,5 +469,32 @@ final class EventInjector {
         case "up": return 126
         default: return 0xFFFF
         }
+    }
+}
+
+enum HelperPortPicker {
+    static func firstFree(preferred: UInt16, range: ClosedRange<UInt16> = 8237...8299) -> UInt16 {
+        if preferred != 0, canBind(preferred) { return preferred }
+        for p in range where p != preferred {
+            if canBind(p) { return p }
+        }
+        return 0
+    }
+
+    static func canBind(_ port: UInt16) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr = in_addr(s_addr: 0)
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        return rc == 0
     }
 }

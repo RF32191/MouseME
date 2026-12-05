@@ -69,24 +69,40 @@ sealed class ReceiverForm : Form
 
     void Start()
     {
-        var ip = LocalIp();
-        var host = Environment.MachineName;
-        var url = $"mouseme://connect?host={ip}&port={Port}&name={Uri.EscapeDataString(host)}";
-        _detail.Text = $"Listening on {ip}:{Port}\nPairing URL:\n{url}";
-        _qr.Image = QrBitmap(url);
-
         _cts = new CancellationTokenSource();
-        _listener = new TcpListener(IPAddress.Any, Port);
-        try
+        int bound = Port;
+        SocketException? last = null;
+        for (int p = Port; p <= Port + 62; p++)
         {
-            _listener.Start();
+            try
+            {
+                var listener = new TcpListener(IPAddress.Any, p);
+                listener.Start();
+                _listener = listener;
+                bound = p;
+                last = null;
+                break;
+            }
+            catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
+            {
+                last = ex;
+            }
         }
-        catch (Exception ex)
+        if (_listener == null)
         {
-            _status.Text = "Could not listen on port 8237";
-            _detail.Text = ex.Message;
+            _status.Text = "Port was busy — close extra copies";
+            _detail.Text = "Another MouseMe Helper is already receiving. Quit extra windows and reopen this app.\n\n"
+                + (last?.Message ?? "Address already in use");
             return;
         }
+
+        var ip = LocalIp();
+        var host = Environment.MachineName;
+        var url = $"mouseme://connect?host={ip}&port={bound}&name={Uri.EscapeDataString(host)}";
+        _status.Text = "Waiting for iPhone…";
+        _detail.Text = (bound == Port ? "" : $"Port {Port} was busy, so this helper is on {bound}.\n")
+            + $"Listening on {ip}:{bound}\nPairing URL:\n{url}";
+        _qr.Image = QrBitmap(url);
         _ = AcceptLoop(_cts.Token);
     }
 
