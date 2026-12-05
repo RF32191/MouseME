@@ -15,29 +15,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install deps + build
-        working-directory: Server
+      - name: Build MouseMe Helper.app
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pyinstaller mouseme-helper.spec
-
-      - name: Zip macOS binary
-        working-directory: Server
-        run: |
-          cd dist
-          zip -9 "MouseMe-Helper-macOS.zip" "MouseMe Helper"
-          ls -lh "MouseMe-Helper-macOS.zip"
+          chmod +x Server/macos/build-app.sh
+          Server/macos/build-app.sh
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
           name: MouseMe-Helper-macOS
-          path: Server/dist/MouseMe-Helper-macOS.zip
+          path: Server/macos/dist/MouseMe-Helper-macOS.zip
           if-no-files-found: error
 
   windows:
@@ -45,40 +32,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-dotnet@v4
         with:
-          python-version: '3.12'
+          dotnet-version: '8.0.x'
 
-      - name: Install deps + build
-        working-directory: Server
+      - name: Publish Windows helper
+        working-directory: Server/windows
         shell: bash
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pyinstaller mouseme-helper.spec
-
-      - name: Stage Windows exe
-        working-directory: Server
-        shell: bash
-        run: |
-          cd dist
-          # PyInstaller names the exe from the spec (`MouseMe Helper.exe`)
-          if [ -f "MouseMe Helper.exe" ]; then
-            cp "MouseMe Helper.exe" MouseMe-Helper-windows.exe
-          elif [ -f "MouseMe-Helper.exe" ]; then
-            cp "MouseMe-Helper.exe" MouseMe-Helper-windows.exe
-          else
-            ls -la
-            echo "Expected MouseMe Helper.exe not found" >&2
-            exit 1
-          fi
-          ls -lh MouseMe-Helper-windows.exe
+          dotnet publish -c Release -r win-x64 --self-contained true \
+            -p:PublishSingleFile=true \
+            -p:IncludeNativeLibrariesForSelfExtract=true \
+            -p:DebugType=none
+          mkdir -p dist
+          cp bin/Release/net8.0-windows/win-x64/publish/MouseMe-Helper.exe dist/MouseMe-Helper-windows.exe
+          ls -lh dist/MouseMe-Helper-windows.exe
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: MouseMe-Helper-windows
-          path: Server/dist/MouseMe-Helper-windows.exe
+          path: Server/windows/dist/MouseMe-Helper-windows.exe
           if-no-files-found: error
 
   release:
@@ -104,13 +78,15 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: MouseMe Helper ${{ github.ref_name }}
           body: |
-            Desktop helper for whole-computer control from the MouseMe iPhone app.
+            Native desktop receivers for whole-computer control from the MouseMe iPhone app.
 
-            **Downloads**
-            - `MouseMe-Helper-macOS.zip` — unzip and run `MouseMe Helper` (Right-click → Open if Gatekeeper warns)
-            - `MouseMe-Helper-windows.exe` — run directly (SmartScreen → More info → Run anyway if needed)
+            **Mac** — unzip and open `MouseMe Helper.app`. First open: Right-click the app → Open.
+            Then tap **Enable clicks, scan & keyboard** and flip the Accessibility switch.
 
-            Pairing: leave the helper running, then on iPhone open MouseMe → Connect → Computers nearby (or scan the QR printed in the helper window).
+            **Windows** — run `MouseMe-Helper-windows.exe`. If SmartScreen appears: More info → Run anyway.
+            Allow the Windows Firewall prompt so your iPhone can connect.
+
+            Pairing: leave the helper window open, then on iPhone open MouseMe → Connect → Computers nearby (Mac) or scan the QR.
 
             Also linked from https://www.drop-dollar.com/mouse
           files: |

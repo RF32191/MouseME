@@ -1,0 +1,426 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import CoreImage
+import Foundation
+import Network
+
+/// Native macOS receiver for the MouseMe iPhone app.
+/// Listens on TCP 8237, advertises `_mouseme._tcp`, injects real cursor/keys.
+@main
+enum MouseMeHelperMain {
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        let delegate = AppDelegate()
+        AppDelegate.retained = delegate
+        app.delegate = delegate
+        app.run()
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    static var retained: AppDelegate?
+
+    private var window: NSWindow!
+    private var statusField: NSTextField!
+    private var detailField: NSTextField!
+    private var qrView: NSImageView!
+    private var enableButton: NSButton!
+    private var listener: NWListener?
+    private var connections: [ObjectIdentifier: NWConnection] = [:]
+    private let port: NWEndpoint.Port = 8237
+    private let injector = EventInjector()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        buildWindow()
+        startListener()
+        refreshTrust()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    private func buildWindow() {
+        let rect = NSRect(x: 0, y: 0, width: 420, height: 560)
+        window = NSWindow(
+            contentRect: rect,
+            styleMask: [.titled, .closable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "MouseMe Helper"
+        window.center()
+        window.isReleasedWhenClosed = false
+
+        let content = NSView(frame: rect)
+        content.wantsLayer = true
+        content.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+
+        let title = makeLabel("Waiting for iPhone…", size: 20, bold: true)
+        title.frame = NSRect(x: 24, y: 510, width: 372, height: 28)
+        statusField = title
+
+        let detail = makeLabel("", size: 12, bold: false)
+        detail.frame = NSRect(x: 24, y: 430, width: 372, height: 72)
+        detailField = detail
+
+        qrView = NSImageView(frame: NSRect(x: 85, y: 160, width: 250, height: 250))
+        qrView.imageScaling = .scaleProportionallyUpOrDown
+
+        enableButton = NSButton(frame: NSRect(x: 24, y: 96, width: 372, height: 36))
+        enableButton.title = "Enable clicks, scroll & keyboard"
+        enableButton.bezelStyle = .rounded
+        enableButton.target = self
+        enableButton.action = #selector(enableClicks)
+
+        let hint = makeLabel(
+            "Keep this window open. On iPhone: MouseMe → Connect → Computers nearby, or scan the QR.",
+            size: 11,
+            bold: false
+        )
+        hint.frame = NSRect(x: 24, y: 24, width: 372, height: 56)
+
+        content.addSubview(title)
+        content.addSubview(detail)
+        content.addSubview(qrView)
+        content.addSubview(enableButton)
+        content.addSubview(hint)
+        window.contentView = content
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    private func makeLabel(_ text: String, size: CGFloat, bold: Bool) -> NSTextField {
+        let f = NSTextField(labelWithString: text)
+        f.font = bold ? .boldSystemFont(ofSize: size) : .systemFont(ofSize: size)
+        f.lineBreakMode = .byWordWrapping
+        f.maximumNumberOfLines = 4
+        return f
+    }
+
+    @objc private func enableClicks() {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+        refreshTrust()
+    }
+
+    private func refreshTrust() {
+        let trusted = AXIsProcessTrusted()
+        enableButton.title = trusted
+            ? "Clicks enabled"
+            : "Enable clicks, scroll & keyboard"
+        enableButton.isEnabled = !trusted
+    }
+
+    private func startListener() {
+        do {
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            listener = try NWListener(using: params, on: port)
+            let host = Host.current().localizedName ?? "Mac"
+            listener?.service = NWListener.Service(name: "MouseMe \(host)", type: "_mouseme._tcp")
+            listener?.newConnectionHandler = { [weak self] conn in
+                self?.accept(conn)
+            }
+            listener?.stateUpdateHandler = { [weak self] state in
+                DispatchQueue.main.async { self?.onListener(state) }
+            }
+            listener?.start(queue: .global(qos: .userInitiated))
+        } catch {
+            statusField.stringValue = "Could not listen on port 8237"
+            detailField.stringValue = error.localizedDescription
+        }
+    }
+
+    private func onListener(_ state: NWListener.State) {
+        switch state {
+        case .ready:
+            statusField.stringValue = "Waiting for iPhone…"
+            let ip = Self.localIP() ?? "unknown"
+            let name = Host.current().localizedName ?? "Mac"
+            let url = "mouseme://connect?host=\(ip)&port=8237&name=\(name)"
+            detailField.stringValue = "Listening on \(ip):8237\nPairing URL:\n\(url)"
+            qrView.image = Self.qrImage(url)
+        case .failed(let err):
+            statusField.stringValue = "Listener failed"
+            detailField.stringValue = err.localizedDescription
+        default:
+            break
+        }
+    }
+
+    private func accept(_ conn: NWConnection) {
+        let id = ObjectIdentifier(conn)
+        connections[id] = conn
+        conn.stateUpdateHandler = { [weak self] state in
+            if case .failed = state { self?.drop(conn) }
+            if case .cancelled = state { self?.drop(conn) }
+        }
+        conn.start(queue: .global(qos: .userInitiated))
+        DispatchQueue.main.async {
+            self.statusField.stringValue = "Phone connected"
+        }
+        receive(conn, leftover: Data())
+    }
+
+    private func drop(_ conn: NWConnection) {
+        connections.removeValue(forKey: ObjectIdentifier(conn))
+        DispatchQueue.main.async { [weak self] in
+            if self?.connections.isEmpty == true {
+                self?.statusField.stringValue = "Waiting for iPhone…"
+            }
+        }
+    }
+
+    private func receive(_ conn: NWConnection, leftover: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            var buf = leftover
+            if let data { buf.append(data) }
+            while let range = buf.range(of: Data([0x0A])) {
+                let line = buf.subdata(in: buf.startIndex..<range.lowerBound)
+                buf.removeSubrange(buf.startIndex..<range.upperBound)
+                if let text = String(data: line, encoding: .utf8) {
+                    self.handleLine(text, on: conn)
+                }
+            }
+            if isComplete || error != nil {
+                conn.cancel()
+                self.drop(conn)
+                return
+            }
+            self.receive(conn, leftover: buf)
+        }
+    }
+
+    private func handleLine(_ line: String, on conn: NWConnection) {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let raw = trimmed.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+              let t = obj["t"] as? String
+        else { return }
+
+        if t == "ping" {
+            let id = obj["id"] ?? NSNull()
+            let payload = try? JSONSerialization.data(withJSONObject: ["t": "pong", "id": id])
+            if var payload {
+                payload.append(0x0A)
+                conn.send(content: payload, completion: .contentProcessed { _ in })
+            }
+            return
+        }
+        if t == "hello" {
+            let name = obj["name"] as? String ?? "iPhone"
+            DispatchQueue.main.async {
+                self.statusField.stringValue = "Connected: \(name)"
+            }
+            return
+        }
+        injector.apply(obj)
+    }
+
+    private static func localIP() -> String? {
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(80).bigEndian
+        inet_pton(AF_INET, "8.8.8.8", &addr.sin_addr)
+        let sock = socket(AF_INET, SOCK_DGRAM, 0)
+        guard sock >= 0 else { return nil }
+        defer { close(sock) }
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connected == 0 else { return nil }
+        var local = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let ok = withUnsafeMutablePointer(to: &local) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(sock, $0, &len)
+            }
+        }
+        guard ok == 0 else { return nil }
+        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        inet_ntop(AF_INET, &local.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN))
+        return String(cString: buf)
+    }
+
+    private static func qrImage(_ text: String) -> NSImage? {
+        guard let data = text.data(using: .ascii),
+              let filter = CIFilter(name: "CIQRCodeGenerator")
+        else { return nil }
+        filter.setValue(data, forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+        let rep = NSCIImageRep(ciImage: scaled)
+        let image = NSImage(size: rep.size)
+        image.addRepresentation(rep)
+        return image
+    }
+}
+
+final class EventInjector {
+    private var scrollX: Double = 0
+    private var scrollY: Double = 0
+
+    func apply(_ evt: [String: Any]) {
+        let t = evt["t"] as? String ?? ""
+        switch t {
+        case "move":
+            move(dx: double(evt["dx"]), dy: double(evt["dy"]))
+        case "click":
+            click(button: evt["button"] as? String ?? "left", action: evt["action"] as? String ?? "click")
+        case "scroll":
+            scroll(dx: double(evt["dx"]), dy: double(evt["dy"]))
+        case "key":
+            key(evt["key"] as? String ?? "", mods: evt["mods"] as? [String] ?? [])
+        case "text":
+            type(evt["text"] as? String ?? "")
+        case "media":
+            media(evt["cmd"] as? String ?? "")
+        case "jiggle":
+            for (dx, dy) in [(40.0, 0.0), (-80.0, 0.0), (80.0, 0.0), (-40.0, 0.0), (0.0, 40.0), (0.0, -80.0), (0.0, 80.0), (0.0, -40.0)] {
+                move(dx: dx, dy: dy)
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+        default:
+            break
+        }
+    }
+
+    private func double(_ any: Any?) -> Double {
+        if let n = any as? NSNumber { return n.doubleValue }
+        if let d = any as? Double { return d }
+        return 0
+    }
+
+    private func move(dx: Double, dy: Double) {
+        guard dx != 0 || dy != 0 else { return }
+        var point = NSEvent.mouseLocation
+        point.x += dx
+        point.y += dy
+        let maxY = NSScreen.screens.map(\.frame.maxY).max() ?? 0
+        CGWarpMouseCursorPosition(CGPoint(x: point.x, y: maxY - point.y))
+    }
+
+    private func click(button: String, action: String) {
+        let loc = CGEvent(source: nil)?.location ?? .zero
+        let cgButton: CGMouseButton
+        let down: CGEventType
+        let up: CGEventType
+        switch button {
+        case "right":
+            cgButton = .right; down = .rightMouseDown; up = .rightMouseUp
+        case "middle":
+            cgButton = .center; down = .otherMouseDown; up = .otherMouseUp
+        default:
+            cgButton = .left; down = .leftMouseDown; up = .leftMouseUp
+        }
+        if action != "up" { post(down, at: loc, button: cgButton) }
+        if action != "down" { post(up, at: loc, button: cgButton) }
+    }
+
+    private func post(_ type: CGEventType, at point: CGPoint, button: CGMouseButton) {
+        guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: button) else { return }
+        event.post(tap: .cghidEventTap)
+    }
+
+    private func scroll(dx: Double, dy: Double) {
+        scrollX += dx
+        scrollY += dy
+        let ix = scrollX.rounded(.towardZero)
+        let iy = scrollY.rounded(.towardZero)
+        guard ix != 0 || iy != 0 else { return }
+        scrollX -= ix
+        scrollY -= iy
+        guard let event = CGEvent(
+            scrollWheelEvent2Source: nil,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: Int32(iy),
+            wheel2: Int32(ix),
+            wheel3: 0
+        ) else { return }
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        event.post(tap: .cghidEventTap)
+    }
+
+    private func type(_ string: String) {
+        for scalar in string.unicodeScalars {
+            var ch = UniChar(scalar.value & 0xFFFF)
+            if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true) {
+                down.keyboardSetUnicodeString(stringLength: 1, unicodeString: &ch)
+                down.post(tap: .cghidEventTap)
+            }
+            if let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
+                up.keyboardSetUnicodeString(stringLength: 1, unicodeString: &ch)
+                up.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
+    private func key(_ name: String, mods: [String]) {
+        var flags: CGEventFlags = []
+        for m in mods {
+            switch m.lowercased() {
+            case "cmd", "command", "win", "super": flags.insert(.maskCommand)
+            case "shift": flags.insert(.maskShift)
+            case "alt", "option", "opt": flags.insert(.maskAlternate)
+            case "ctrl", "control": flags.insert(.maskControl)
+            default: break
+            }
+        }
+        let code = Self.keyCode(name)
+        if code != 0xFFFF {
+            if let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true) {
+                down.flags = flags
+                down.post(tap: .cghidEventTap)
+            }
+            if let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) {
+                up.flags = flags
+                up.post(tap: .cghidEventTap)
+            }
+        } else if name.count == 1 {
+            type(name)
+        }
+    }
+
+    private func media(_ cmd: String) {
+        let code: CGKeyCode?
+        switch cmd {
+        case "volume_up": code = 0x48
+        case "volume_down": code = 0x49
+        case "mute": code = 0x4A
+        default: code = nil
+        }
+        guard let code else { return }
+        if let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true) {
+            down.post(tap: .cghidEventTap)
+        }
+        if let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) {
+            up.post(tap: .cghidEventTap)
+        }
+    }
+
+    private static func keyCode(_ name: String) -> CGKeyCode {
+        switch name.lowercased() {
+        case "return", "enter": return 36
+        case "tab": return 48
+        case "space": return 49
+        case "delete", "backspace": return 51
+        case "escape", "esc": return 53
+        case "left": return 123
+        case "right": return 124
+        case "down": return 125
+        case "up": return 126
+        default: return 0xFFFF
+        }
+    }
+}

@@ -1,0 +1,50 @@
+#!/bin/bash
+# Build a double-clickable MouseMe Helper.app (universal Mach-O) and zip it.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+DIST="$ROOT/dist"
+APP="$DIST/MouseMe Helper.app"
+BIN="$APP/Contents/MacOS/MouseMe Helper"
+SDK="$(xcrun --sdk macosx --show-sdk-path)"
+SRC="$ROOT/MouseMeHelper.swift"
+
+rm -rf "$DIST"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$ROOT/Info.plist" "$APP/Contents/Info.plist"
+
+build_one() {
+  local arch="$1"
+  local out="$2"
+  xcrun swiftc -parse-as-library -O \
+    -target "${arch}-apple-macos13" \
+    -sdk "$SDK" \
+    -framework AppKit \
+    -framework Network \
+    -framework CoreGraphics \
+    -framework ApplicationServices \
+    -framework CoreImage \
+    -o "$out" \
+    "$SRC"
+}
+
+ARM="$DIST/helper-arm64"
+X86="$DIST/helper-x86_64"
+build_one arm64 "$ARM"
+if build_one x86_64 "$X86"; then
+  lipo -create "$ARM" "$X86" -output "$BIN"
+  rm -f "$ARM" "$X86"
+else
+  echo "x86_64 build skipped; shipping arm64 only" >&2
+  mv "$ARM" "$BIN"
+fi
+chmod +x "$BIN"
+xattr -cr "$APP" 2>/dev/null || true
+
+# Ad-hoc sign so macOS treats it as an application (Developer ID/notarize later).
+codesign --force --deep --sign - --timestamp=none "$APP"
+
+# Finder-friendly zip that preserves the .app bundle, without AppleDouble junk.
+export COPYFILE_DISABLE=1
+ditto -c -k --norsrc --keepParent "$APP" "$DIST/MouseMe-Helper-macOS.zip"
+ls -lh "$DIST/MouseMe-Helper-macOS.zip"
+file "$BIN"

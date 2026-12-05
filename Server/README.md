@@ -4,13 +4,30 @@ The iOS app sends mouse / keyboard / media events to this helper, which
 injects them as real input on macOS, Windows, or Linux. There are four ways
 to connect; pick whichever suits your setup.
 
-Prebuilt downloads (Mac `.zip` / Windows `.exe`) ship from GitHub Releases and
-are linked on [drop-dollar.com/mouse](https://www.drop-dollar.com/mouse):
+Prebuilt downloads ship from GitHub Releases and are linked on
+[drop-dollar.com/mouse](https://www.drop-dollar.com/mouse):
 
-- `MouseMe-Helper-macOS.zip`
-- `MouseMe-Helper-windows.exe`
+- **Mac** `MouseMe-Helper-macOS.zip` — native `MouseMe Helper.app` (unzip, Right-click → Open)
+- **Windows** `MouseMe-Helper-windows.exe` — native WinForms receiver
 
-## Setup (from source)
+These replace the old PyInstaller builds (Finder could not open the Mac binary,
+and Windows Defender treated the packed Python as malware).
+
+## Native builds
+
+```bash
+# macOS .app
+chmod +x macos/build-app.sh
+macos/build-app.sh
+# → macos/dist/MouseMe Helper.app and MouseMe-Helper-macOS.zip
+
+# Windows .exe (on Windows, or via GitHub Actions)
+dotnet publish windows/MouseMeHelper.csproj -c Release -r win-x64 --self-contained true
+```
+
+CI: `.github/workflows/desktop-helper.yml` builds both on tag `helper-v*`.
+
+## Python helper (from source, optional)
 
 ```bash
 python3 -m venv .venv
@@ -18,16 +35,6 @@ source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 python3 mouseme_server.py
 ```
-
-## Build one-file binaries
-
-```bash
-pip install -r requirements.txt
-pyinstaller mouseme-helper.spec
-# → dist/MouseMe Helper   (macOS) or dist/MouseMe Helper.exe (Windows)
-```
-
-CI: `.github/workflows/desktop-helper.yml` builds both platforms on tag `helper-v*`.
 
 ## Connection modes
 

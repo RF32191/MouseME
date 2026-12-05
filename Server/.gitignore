@@ -1,0 +1,10 @@
+macos/dist/
+windows/bin/
+windows/obj/
+windows/dist/
+__pycache__/
+*.pyc
+.venv/
+build/
+dist/
+*.spec.bak
